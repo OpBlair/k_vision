@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Phone Camera Sender</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #111827;
+      color: #f9fafb;
+      text-align: center;
+      padding: 1.25rem;
+      margin: 0;
+    }
+    h2 { margin: 0 0 0.85rem; font-size: 1.3rem; }
+    button {
+      font-size: 1rem;
+      padding: 0.85rem 1.5rem;
+      border: none;
+      border-radius: 10px;
+      background: #22c55e;
+      color: #052e16;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button:disabled {
+      background: #374151;
+      color: #9ca3af;
+      cursor: not-allowed;
+    }
+    #status {
+      margin-top: 0.75rem;
+      color: #9ca3af;
+      font-size: 0.92rem;
+    }
+    #tiltReadout {
+      margin-top: 0.4rem;
+      color: #38bdf8;
+      font-size: 0.88rem;
+      font-variant-numeric: tabular-nums;
+    }
+    video {
+      width: 100%;
+      max-width: 560px;
+      aspect-ratio: 16 / 9;
+      max-height: 62vh;
+      object-fit: contain;
+      border-radius: 12px;
+      background: #000;
+      margin-top: 1rem;
+      border: 1px solid #1f2937;
+    }
+  </style>
+</head>
+<body>
+  <h2>Phone Camera Stream</h2>
+  <button id="startBtn">Start Camera &amp; Stream</button>
+  <div id="status">Tap the button to start</div>
+  <div id="tiltReadout">Pitch: --° | Roll: --°</div>
+  <video id="localVideo" autoplay playsinline muted></video>
+
+  <script>
+    const startBtn = document.getElementById("startBtn");
+    const statusEl = document.getElementById("status");
+    const tiltReadout = document.getElementById("tiltReadout");
+    const localVideo = document.getElementById("localVideo");
+
+    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    });
+
+    const pendingCandidates = [];
+    let remoteDescriptionSet = false;
+    let tiltEnabled = false;
+    let lastTiltSent = 0;
+
+    function handleOrientation(event) {
+      if (!tiltEnabled) return;
+      const now = performance.now();
+      if (now - lastTiltSent < 50) return;
+      lastTiltSent = now;
+
+      const beta = event.beta !== null ? Number(event.beta.toFixed(1)) : null;   // Front/back tilt
+      const gamma = event.gamma !== null ? Number(event.gamma.toFixed(1)) : null; // Left/right tilt
+
+      tiltReadout.textContent =
+        `Pitch: ${beta !== null ? beta + "°" : "--"} | Roll: ${gamma !== null ? gamma + "°" : "--"}`;
+
+      if (ws.readyState === WebSocket.OPEN && (beta !== null || gamma !== null)) {
+        ws.send(JSON.stringify({ type: "tilt", beta, gamma }));
+      }
+    }
+
+    async function enableTiltSensors() {
+      if (
+        typeof DeviceOrientationEvent !== "undefined" &&
+        typeof DeviceOrientationEvent.requestPermission === "function"
+      ) {
+        try {
+          const permission = await DeviceOrientationEvent.requestPermission();
+          if (permission !== "granted") {
+            tiltReadout.textContent = "Tilt permission denied";
+            return;
+          }
+        } catch (err) {
+          tiltReadout.textContent = "Tilt sensor unavailable";
+          return;
+        }
+      }
+
+      if ("DeviceOrientationEvent" in window) {
+        window.addEventListener("deviceorientation", handleOrientation, true);
+        tiltEnabled = true;
+      } else {
+        tiltReadout.textContent = "Device orientation not supported";
+      }
+    }
+
+    ws.onmessage = async (event) => {
+      const msg = JSON.parse(event.data);
+
+      if (msg.type === "answer") {
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        remoteDescriptionSet = true;
+        while (pendingCandidates.length) {
+          await pc.addIceCandidate(pendingCandidates.shift());
+        }
+        statusEl.textContent = "Connected! Streaming to laptop.";
+      } else if (msg.type === "candidate" && msg.candidate) {
+        const candidate = new RTCIceCandidate(msg.candidate);
+        if (remoteDescriptionSet) {
+          await pc.addIceCandidate(candidate);
+        } else {
+          pendingCandidates.push(candidate);
+        }
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "candidate", candidate: event.candidate }));
+      }
+    };
+
+    startBtn.onclick = async () => {
+      startBtn.disabled = true;
+      statusEl.textContent = "Requesting camera access...";
+
+      try {
+        // Request 1280x720 landscape (16:9) on the rear camera
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            aspectRatio: { ideal: 16 / 9 }
+          },
+          audio: false
+        });
+
+        localVideo.srcObject = stream;
+        stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
+        await enableTiltSensors();
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        ws.send(JSON.stringify({ type: "offer", sdp: pc.localDescription }));
+        statusEl.textContent = "Waiting for laptop receiver...";
+      } catch (err) {
+        statusEl.textContent = `Camera error: ${err.message}`;
+        startBtn.disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>

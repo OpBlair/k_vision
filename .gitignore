@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated TLS certs & keys
+certs/
+cert.pem
+key.pem
+
+# Model weights & vision caches
+models/
+*.pt
+*.onnx
+runs/
+src/

@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Laptop WebRTC Receiver & Analyzer</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100vh;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    .app {
+      height: 100vh;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 0.9rem;
+      padding: 1rem 1.25rem;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      min-height: 2rem;
+    }
+    h2 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+    #status {
+      color: #94a3b8;
+      font-size: 0.9rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .workspace {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 290px;
+      gap: 1rem;
+      align-items: stretch;
+    }
+    .stage {
+      min-height: 0;
+      min-width: 0;
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.5rem;
+      position: relative;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border-radius: 8px;
+      background: #000;
+    }
+    .panel {
+      min-height: 0;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 1rem;
+      display: grid;
+      grid-template-rows: repeat(5, minmax(0, 1fr));
+      gap: 0.5rem;
+    }
+    .stat {
+      background: #0f172a;
+      border-radius: 8px;
+      padding: 0.55rem 0.75rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+    .label {
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #94a3b8;
+    }
+    .metric {
+      font-size: 1.25rem;
+      font-weight: 700;
+      color: #38bdf8;
+      margin-top: 0.15rem;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h2>Laptop Receiver &amp; Live Analysis</h2>
+      <div id="status">Waiting for phone stream...</div>
+    </header>
+
+    <main class="workspace">
+      <div class="stage">
+        <video id="remoteVideo" autoplay playsinline muted></video>
+      </div>
+
+      <aside class="panel">
+        <div class="stat">
+          <div class="label">Pitch (Front / Back Tilt)</div>
+          <div class="metric" id="pitchVal">--</div>
+        </div>
+        <div class="stat">
+          <div class="label">Roll (Left / Right Tilt)</div>
+          <div class="metric" id="rollVal">--</div>
+        </div>
+        <div class="stat">
+          <div class="label">Video Resolution</div>
+          <div class="metric" id="resVal">--</div>
+        </div>
+        <div class="stat">
+          <div class="label">Avg Brightness (0–255)</div>
+          <div class="metric" id="brightVal">--</div>
+        </div>
+        <div class="stat">
+          <div class="label">Motion Score</div>
+          <div class="metric" id="motionVal">--</div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <canvas id="analysisCanvas" style="display:none;"></canvas>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const remoteVideo = document.getElementById("remoteVideo");
+    const canvas = document.getElementById("analysisCanvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+    const pitchVal = document.getElementById("pitchVal");
+    const rollVal = document.getElementById("rollVal");
+    const resVal = document.getElementById("resVal");
+    const brightVal = document.getElementById("brightVal");
+    const motionVal = document.getElementById("motionVal");
+
+    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    });
+
+    const pendingCandidates = [];
+    let remoteDescriptionSet = false;
+    let prevGray = null;
+
+    pc.ontrack = (event) => {
+      remoteVideo.srcObject = event.streams[0];
+      statusEl.textContent = "Live stream active!";
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "candidate", candidate: event.candidate }));
+      }
+    };
+
+    ws.onmessage = async (event) => {
+      const msg = JSON.parse(event.data);
+
+      if (msg.type === "tilt") {
+        pitchVal.textContent = msg.beta !== null ? `${msg.beta}°` : "--";
+        rollVal.textContent = msg.gamma !== null ? `${msg.gamma}°` : "--";
+        return;
+      }
+
+      if (msg.type === "offer") {
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        remoteDescriptionSet = true;
+
+        while (pendingCandidates.length) {
+          await pc.addIceCandidate(pendingCandidates.shift());
+        }
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: "answer", sdp: pc.localDescription }));
+      } else if (msg.type === "candidate" && msg.candidate) {
+        const candidate = new RTCIceCandidate(msg.candidate);
+        if (remoteDescriptionSet) {
+          await pc.addIceCandidate(candidate);
+        } else {
+          pendingCandidates.push(candidate);
+        }
+      }
+    };
+
+    function analyzeFrame() {
+      if (remoteVideo.readyState >= 2 && remoteVideo.videoWidth > 0) {
+        const w = 160;
+        const h = Math.max(1, Math.round((remoteVideo.videoHeight / remoteVideo.videoWidth) * w));
+
+        canvas.width = w;
+        canvas.height = h;
+        ctx.drawImage(remoteVideo, 0, 0, w, h);
+
+        const frame = ctx.getImageData(0, 0, w, h).data;
+        const gray = new Uint8Array(w * h);
+
+        let brightnessSum = 0;
+        let motionSum = 0;
+
+        for (let i = 0, p = 0; i < frame.length; i += 4, p++) {
+          const lum = (frame[i] * 0.299 + frame[i + 1] * 0.587 + frame[i + 2] * 0.114) | 0;
+          gray[p] = lum;
+          brightnessSum += lum;
+          if (prevGray) {
+            motionSum += Math.abs(lum - prevGray[p]);
+          }
+        }
+
+        prevGray = gray;
+        resVal.textContent = `${remoteVideo.videoWidth}×${remoteVideo.videoHeight}`;
+        brightVal.textContent = (brightnessSum / (w * h)).toFixed(1);
+        motionVal.textContent = (motionSum / (w * h)).toFixed(1);
+      }
+
+      requestAnimationFrame(analyzeFrame);
+    }
+
+    requestAnimationFrame(analyzeFrame);
+  </script>
+</body>
+</html>
