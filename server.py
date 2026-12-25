@@ -1,17 +1,23 @@
-import os
-import ssl
-import socket
-import ipaddress
+import asyncio
 import datetime
-from aiohttp import web, WSMsgType
+import ipaddress
+import json
+import os
+import socket
+import ssl
+
+from aiohttp import WSMsgType, web
 from cryptography import x509
-from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+
+from analyzer import PythonVideoAnalyzer
 
 CERT_FILE = "cert.pem"
 KEY_FILE = "key.pem"
 clients = set()
+analyzer = PythonVideoAnalyzer(model_path="yolov8n.pt", conf=0.35)
 
 
 def get_local_ip():
@@ -73,8 +79,12 @@ async def serve_laptop(request):
     return web.FileResponse("laptop.html")
 
 
+async def serve_favicon(request):
+    return web.Response(status=204)
+
+
 async def websocket_handler(request):
-    ws = web.WebSocketResponse()
+    ws = web.WebSocketResponse(max_msg_size=10 * 1024 * 1024)
     await ws.prepare(request)
     clients.add(ws)
     print(f"[+] Client connected ({len(clients)} active)")
@@ -82,7 +92,19 @@ async def websocket_handler(request):
     try:
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
-                # Relay signaling messages to all other connected peers
+                try:
+                    payload = json.loads(msg.data)
+                except Exception:
+                    continue
+
+                if payload.get("type") == "frame" and payload.get("data"):
+                    result = await asyncio.to_thread(
+                        analyzer.analyze_base64_jpeg, payload["data"]
+                    )
+                    if not ws.closed:
+                        await ws.send_json(result)
+                    continue
+
                 for peer in list(clients):
                     if peer is not ws and not peer.closed:
                         await peer.send_str(msg.data)
@@ -104,6 +126,7 @@ if __name__ == "__main__":
     app.router.add_get("/", serve_phone)
     app.router.add_get("/phone", serve_phone)
     app.router.add_get("/laptop", serve_laptop)
+    app.router.add_get("/favicon.ico", serve_favicon)
     app.router.add_get("/ws", websocket_handler)
 
     print("\n=== WebRTC Camera Bridge Running ===")
